@@ -52,49 +52,111 @@ function Wait-AndExit {
     exit $ExitCode
 }
 
+# A version GitHub could plausibly have tagged: 4.6.0, 4.6, 4.6.0-beta.1.
+# The download URL is built out of this string, so anything that is not a
+# version number is rejected here instead of becoming an unexplained 404.
+function Test-VersionString {
+    param([string]$Candidate)
+    return $Candidate -match '^\d+\.\d+(\.\d+)?([-+][0-9A-Za-z.-]+)?$'
+}
+
+# PowerShell 5.1 surfaces a WebException and 7.x an HttpResponseMessage; both
+# expose StatusCode as an enum, and neither is present for a DNS or TCP failure.
+function Get-ErrorStatusCode {
+    param($ErrorRecord)
+    try {
+        $response = $ErrorRecord.Exception.Response
+        if ($response -and $response.StatusCode) { return [int]$response.StatusCode }
+    } catch { }
+    return 0
+}
+
+function Show-NoReleaseError {
+    Script-Error "No release has been published to $Repo yet, so there is nothing to install."
+    Write-Host "  See https://github.com/$Repo/releases" -ForegroundColor Yellow
+}
+
 function Get-ReleaseVersion {
     if ($Version) {
-        $script:ReleaseVersion = $Version
+        # Accept "4.6.0" and "v4.6.0" alike - the download URL adds the "v" back,
+        # and "vv4.6.0" is a 404 with no useful message.
+        $script:ReleaseVersion = $Version -replace "^v", ""
+        if (-not (Test-VersionString $script:ReleaseVersion)) {
+            Script-Error "Version '$Version' is not a version number. Use something like `$Version = `"4.6.0`""
+            return $false
+        }
         Info "Using specified version: v$($script:ReleaseVersion)"
         return $true
     }
 
     Info "Fetching latest version..."
 
-    # Method 1: Try GitHub API
+    # Method 1: the releases API. A 404 means no release has been published,
+    # which is terminal and distinct from being rate limited.
     try {
         $release = Invoke-RestMethod -Uri "$GithubApi/latest" -Headers (Get-AuthHeaders) -TimeoutSec 10
-        $script:ReleaseVersion = $release.tag_name -replace "^v", ""
-        Info "Latest version: v$($script:ReleaseVersion)"
-        return $true
-    } catch {
-        Warn "GitHub API failed (rate limit?), trying fallback..."
-    }
-
-    # Method 2: Fallback - parse updater.json from releases (no API rate limit)
-    try {
-        $updaterJson = Invoke-RestMethod -Uri "https://github.com/$Repo/releases/latest/download/updater.json" -TimeoutSec 10
-        $script:ReleaseVersion = $updaterJson.version -replace "^v", ""
-        Info "Latest version (from updater.json): v$($script:ReleaseVersion)"
-        return $true
-    } catch {
-        Warn "Fallback failed, trying redirect method..."
-    }
-
-    # Method 3: Last resort - follow redirect from /releases/latest
-    try {
-        Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue -UseBasicParsing
-    } catch {
-        $redirectUrl = $_.Exception.Response.Headers.Location
-        if ($redirectUrl -and $redirectUrl -match "/tag/v?(.+)$") {
-            $script:ReleaseVersion = $Matches[1]
-            Info "Latest version (from redirect): v$($script:ReleaseVersion)"
+        $candidate = "$($release.tag_name)" -replace "^v", ""
+        if (Test-VersionString $candidate) {
+            $script:ReleaseVersion = $candidate
+            Info "Latest version: v$($script:ReleaseVersion)"
             return $true
+        }
+        Warn "Release API returned an unusable tag name: '$($release.tag_name)'"
+    } catch {
+        $status = Get-ErrorStatusCode $_
+        if ($status -eq 404) {
+            Show-NoReleaseError
+            return $false
+        }
+        if ($status -eq 0) {
+            Warn "Release API unreachable; trying fallbacks..."
+        } else {
+            Warn "Release API unavailable (HTTP $status); trying fallbacks..."
         }
     }
 
+    # Method 2: updater.json published alongside the release (no API rate limit).
+    try {
+        $updaterJson = Invoke-RestMethod -Uri "https://github.com/$Repo/releases/latest/download/updater.json" -TimeoutSec 10
+        $candidate = "$($updaterJson.version)" -replace "^v", ""
+        if (Test-VersionString $candidate) {
+            $script:ReleaseVersion = $candidate
+            Info "Latest version (from updater.json): v$($script:ReleaseVersion)"
+            return $true
+        }
+    } catch {
+        Warn "No updater.json on the latest release; trying the releases redirect..."
+    }
+
+    # Method 3: the /releases/latest redirect. 5.1 throws on a 302 that is not
+    # followed while 7.x returns the response, so the Location header is read
+    # from whichever of the two arrives. With no release published GitHub
+    # redirects to the releases LISTING, which has no /tag/ segment - that is
+    # what keeps a URL from being mistaken for a version number.
+    $redirectUrl = $null
+    try {
+        $resp = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+        $redirectUrl = $resp.Headers.Location
+    } catch {
+        try { $redirectUrl = $_.Exception.Response.Headers.Location } catch { $redirectUrl = $null }
+    }
+    if ($redirectUrl -is [array]) { $redirectUrl = $redirectUrl[0] }
+    $redirectUrl = "$redirectUrl"
+
+    if ($redirectUrl -match "/tag/v?(.+)$") {
+        $candidate = $Matches[1]
+        if (Test-VersionString $candidate) {
+            $script:ReleaseVersion = $candidate
+            Info "Latest version (from redirect): v$($script:ReleaseVersion)"
+            return $true
+        }
+    } elseif ($redirectUrl) {
+        Show-NoReleaseError
+        return $false
+    }
+
     Script-Error "Failed to determine latest version. Try specifying version manually:"
-    Write-Host '  $Version = "4.3.3"; irm https://raw.githubusercontent.com/Omnius-Cloud-Private-Limited/omnius-ai-toolkit-releases/main/install.ps1 | iex' -ForegroundColor Yellow
+    Write-Host '  $Version = "4.6.0"; irm https://raw.githubusercontent.com/Omnius-Cloud-Private-Limited/omnius-ai-toolkit-releases/main/install.ps1 | iex' -ForegroundColor Yellow
     return $false
 }
 

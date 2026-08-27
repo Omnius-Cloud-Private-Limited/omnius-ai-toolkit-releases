@@ -28,12 +28,22 @@ if [ -z "$LATEST_RELEASE" ] || printf '%s' "$LATEST_RELEASE" | grep -q '"message
     fi
     exit 1
 fi
-PKGVER=$(echo "$LATEST_RELEASE" | grep '"tag_name":' | sed -E 's/.*"v([^"]+)".*/\1/')
+PKGVER=$(echo "$LATEST_RELEASE" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed -E 's/.*"([^"]*)"$/\1/')
+PKGVER="${PKGVER#v}"
 
 if [ -z "$PKGVER" ]; then
     echo "❌ Error: Could not fetch latest version."
     exit 1
 fi
+
+# pkgver goes straight into the PKGBUILD and the asset URLs, so a tag_name that
+# is not a version number has to stop here rather than become a 404 later.
+case "$PKGVER" in
+    *[!0-9.a-zA-Z+-]* | "" )
+        echo "❌ Error: '$PKGVER' is not a version number." >&2
+        exit 1
+        ;;
+esac
 
 echo "📦 Latest version: v$PKGVER"
 

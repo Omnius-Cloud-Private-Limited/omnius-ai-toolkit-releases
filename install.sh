@@ -128,40 +128,77 @@ detect_linux_distro() {
     info "Package manager: $PKG_MANAGER ($PKG_EXT)"
 }
 
+# A version GitHub could plausibly have tagged: 4.6.0, 4.6, 4.6.0-beta.1.
+# Every download URL below is built out of this string, so anything that is not
+# a version number has to be rejected here rather than pasted into a URL and
+# reported later as a mysterious 404.
+is_version() {
+    [[ "${1:-}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?([-+][0-9A-Za-z.-]+)?$ ]]
+}
+
+no_release_error() {
+    error "No release has been published to ${REPO} yet, so there is nothing to install. See https://github.com/${REPO}/releases"
+}
+
 # Get latest or specific version
 get_version() {
     if [[ -n "${VERSION:-}" ]]; then
-        RELEASE_VERSION="$VERSION"
+        # Accept "4.6.0" and "v4.6.0" alike - the download URLs add the "v" back,
+        # and "vv4.6.0" is a 404 with no useful message.
+        RELEASE_VERSION="${VERSION#v}"
+        if ! is_version "$RELEASE_VERSION"; then
+            error "VERSION='${VERSION}' is not a version number. Use something like VERSION=4.6.0"
+        fi
         info "Using specified version: v$RELEASE_VERSION"
         return
     fi
 
     info "Fetching latest version..."
 
-    # Method 1: Try GitHub API
-    local response
-    if response=$(auth_curl -fsSL -H "User-Agent: Omnius-Installer" "${GITHUB_API}/latest" 2>/dev/null); then
-        RELEASE_VERSION=$(echo "$response" | grep '"tag_name"' | sed -E 's/.*"v([^"]+)".*/\1/')
-        if [[ -n "$RELEASE_VERSION" ]]; then
+    # Method 1: the releases API. The status code is kept because "no release
+    # published" (404) and "rate limited" (403) call for different advice, and
+    # the old code reported both as the latter.
+    local response http_code
+    response=$(auth_curl -sSL -w '\n%{http_code}' -H "User-Agent: Omnius-Installer" "${GITHUB_API}/latest" 2>/dev/null || true)
+    http_code="${response##*$'\n'}"
+    response="${response%$'\n'*}"
+
+    if [[ "$http_code" == "404" ]]; then
+        no_release_error
+    fi
+
+    if [[ "$http_code" == "200" ]]; then
+        # `|| true` because pipefail turns "grep matched nothing" into an abort.
+        RELEASE_VERSION=$(printf '%s' "$response" \
+            | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+            | head -n1 \
+            | sed -E 's/.*"([^"]*)"$/\1/' || true)
+        RELEASE_VERSION="${RELEASE_VERSION#v}"
+        if is_version "$RELEASE_VERSION"; then
             info "Latest version: v$RELEASE_VERSION"
             return
         fi
+        RELEASE_VERSION=""
     fi
 
-    # Method 2: Fallback - parse from redirect URL (no rate limit)
-    info "API rate limited, using fallback method..."
+    # Method 2: the /releases/latest redirect, which is not rate limited.
+    # With no release published GitHub redirects to the releases LISTING rather
+    # than to a tag, so the /tag/ segment is what separates a version from a URL
+    # that would otherwise be substituted into the download path verbatim.
+    warn "Release API unavailable (HTTP ${http_code:-none}); trying the releases redirect..."
     local redirect_url
-    redirect_url=$(auth_curl -fsSI "https://github.com/${REPO}/releases/latest" 2>/dev/null | grep -i "^location:" | tr -d '\r' | awk '{print $2}')
+    redirect_url=$(auth_curl -fsSI "https://github.com/${REPO}/releases/latest" 2>/dev/null | grep -i "^location:" | tr -d '\r' | awk '{print $2}' || true)
 
-    if [[ -n "$redirect_url" ]]; then
-        RELEASE_VERSION=$(echo "$redirect_url" | sed -E 's|.*/tag/v||')
+    if [[ "$redirect_url" == */tag/* ]]; then
+        RELEASE_VERSION="${redirect_url##*/tag/}"
+        RELEASE_VERSION="${RELEASE_VERSION#v}"
+    elif [[ -n "$redirect_url" ]]; then
+        # Landed on the listing instead of a tag: the repo has no releases.
+        no_release_error
     fi
 
-    if [[ -z "${RELEASE_VERSION:-}" ]]; then
-        if [[ -z "$GH_TOKEN" ]]; then
-            error "Failed to fetch latest version from ${REPO}. Check your network, or specify VERSION=x.x.x"
-        fi
-        error "Failed to fetch latest version. Try specifying VERSION=x.x.x"
+    if ! is_version "${RELEASE_VERSION:-}"; then
+        error "Could not determine the latest version of ${REPO}. Check your network, or pin one with VERSION=4.6.0"
     fi
 
     info "Latest version: v$RELEASE_VERSION"
@@ -310,7 +347,7 @@ install_linux() {
             run cp "$DOWNLOAD_PATH" "${install_dir}/omnius-ai-toolkit"
 
             # Drop pre-rebrand binaries; otherwise the old name stays on PATH and
-            # silently launches a stale build against the same ~/.antigravity_tools
+            # silently launches a stale build against the same ~/.omnius_ai_toolkit
             # and port 8045.
             local old_bin
             for old_bin in omnius-toolkit antigravity-tools antigravity-manager; do
